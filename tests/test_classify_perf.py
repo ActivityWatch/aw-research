@@ -99,4 +99,38 @@ def test_categorytimes_per_day_matches_categorytime_per_day():
         aligned = s.reindex(df.index, fill_value=0.0)
         assert (df[cat] - aligned).abs().max() < 1e-12
 
+    # Hierarchy prefix and empty-string catch-all selectors match categorytime_per_day
+    sel_df = categorytimes_per_day(
+        events, categories=["Work -> Programming", "Media", ""]
+    )
+    assert set(sel_df.columns) == {"Work -> Programming", "Media", ""}
+    for sel in sel_df.columns:
+        s = categorytime_per_day(events, sel)
+        aligned = s.reindex(sel_df.index, fill_value=0.0)
+        assert (sel_df[sel] - aligned).abs().max() < 1e-12
+
     assert categorytimes_per_day([]).empty
+
+
+def test_classify_unicode_ignorecase_and_separator_escape_safety():
+    """Unicode re.IGNORECASE folding (s <-> ſ, σ <-> ς) and \\x0a / char-range
+    patterns must match Python re.search semantics identically."""
+    rules = [
+        (r"(?i)s", "LongS", None),
+        (r"(?i)σ", "Sigma", None),
+        (r"\x0a", "EscapedNewline", None),
+        (r"[\t-\r]", "RangeWithNewline", None),
+    ]
+    cls._init_classes(new_classes=rules)
+
+    events = [
+        _ev(1, 1.0, title="\u017f"),  # ſ matches (?i)s
+        _ev(1, 1.0, title="\u03c2"),  # ς matches (?i)σ
+        _ev(1, 1.0, title="foo"),
+        _ev(1, 1.0, title="bar"),
+    ]
+    out = cls.classify(events)
+    assert "LongS" in out[0].data["$tags"]
+    assert "Sigma" in out[1].data["$tags"]
+    assert out[2].data["$tags"] == {"Uncategorized"}
+    assert out[3].data["$tags"] == {"Uncategorized"}

@@ -164,9 +164,11 @@ def build_category_path(cat: str) -> List[str]:
 
 _NEVER_MATCH = "(?!)"
 _REGEX_META = frozenset(r".^$*+?{}[]\|()")
-# Patterns containing any of these cannot safely run across a '\n'-joined blob
-# (they could match '\n', depend on whole-string \A/\Z, or set inline s/m flags).
-_UNSAFE_BLOB_RE = re.compile(r"\\(?:s|n|r|W|D|S|A|Z)|\[\^|\(\?[a-zA-Z]*[sm]")
+# Patterns containing any of these might match '\n', cross line boundaries,
+# depend on whole-string \A/\Z, or alter flags; route them to per-string matching.
+_UNSAFE_BLOB_RE = re.compile(
+    r"\\(?:s|n|r|v|f|W|D|S|A|Z|x|u|U|N|[0-7])|\[\^|\[[^\]]*-[^\]]*\]|\n|\(\?[a-zA-Z]*[sm]"
+)
 _INLINE_FLAG_RE = re.compile(r"\(\?[aiLmsux]+\)")
 
 
@@ -310,9 +312,9 @@ class _CompiledClasses:
             rems: List[str] = []
             for branch in _split_top_level_alt(body):
                 lits = _extract_literals(branch)
-                if lits is not None and not (
-                    ci and any(lt.lower() != lt.casefold() for lt in lits)
-                ):
+                # Case-insensitive literal fast path is only exact on ASCII
+                # (Unicode re.IGNORECASE folds e.g. 's' <-> 'ſ' and 'σ' <-> 'ς').
+                if lits is not None and (not ci or all(lt.isascii() for lt in lits)):
                     for lt in lits:
                         if ci:
                             self.lits_ci.append((lt.lower(), cat_with_parents))
@@ -330,7 +332,14 @@ class _CompiledClasses:
                     )
                 else:
                     flags = re.MULTILINE | (re.IGNORECASE if ci else 0)
-                    self.blob_res.append((re.compile(rem_pat, flags), cat_with_parents))
+                    compiled_rem = re.compile(rem_pat, flags)
+                    if compiled_rem.search("\n") is not None:
+                        rem_full = ("(?i)" + rem_pat) if ci else rem_pat
+                        self.fallback_res.append(
+                            (re.compile(rem_full), cat, cat_with_parents)
+                        )
+                    else:
+                        self.blob_res.append((compiled_rem, cat_with_parents))
 
 
 _compiled_cache: Optional[_CompiledClasses] = None
@@ -374,13 +383,21 @@ def classify(
     # and resolve category paths/hierarchies once per distinct (title, app, url).
     keys = {(e.data.get("title"), e.data.get("app"), e.data.get("url")) for e in events}
     unique_strings = {v for k in keys for v in k if isinstance(v, str)}
-    single_lines = [s for s in unique_strings if "\n" not in s]
-    multi_lines = [s for s in unique_strings if "\n" in s]
+    # Fast blob path applies to single-line ASCII strings (guaranteed exact for
+    # ASCII re.IGNORECASE); strings with '\n' or non-ASCII chars use full rules.
+    fast_strings = [
+        s
+        for s in unique_strings
+        if "\n" not in s and (not compiled.lits_ci or s.isascii())
+    ]
+    direct_strings = [
+        s for s in unique_strings if "\n" in s or (compiled.lits_ci and not s.isascii())
+    ]
 
     str_tags: Dict[str, Set[str]] = {}
-    if single_lines:
-        sl_tags: List[Set[str]] = [set() for _ in range(len(single_lines))]
-        blob, offsets = _build_blob(single_lines)
+    if fast_strings:
+        sl_tags: List[Set[str]] = [set() for _ in range(len(fast_strings))]
+        blob, offsets = _build_blob(fast_strings)
         blob_len = len(blob)
 
         # 1. Case-sensitive literals via C str.find()
@@ -392,22 +409,16 @@ def classify(
                 sl_tags[idx] |= cat_with_parents
                 p = bfind(lit, offsets[idx + 1])
 
-        # 2. Case-insensitive literals via C str.find() on lowercased blob
+        # 2. Case-insensitive ASCII literals via C str.find() on lowercased blob
         if compiled.lits_ci:
             blob_lower = blob.lower()
-            if len(blob_lower) == blob_len:
-                offsets_lower = offsets
-            else:
-                blob_lower, offsets_lower = _build_blob(
-                    [s.lower() for s in single_lines]
-                )
             blfind = blob_lower.find
             for lit, cat_with_parents in compiled.lits_ci:
                 p = blfind(lit)
                 while p != -1:
-                    idx = bisect_right(offsets_lower, p) - 1
+                    idx = bisect_right(offsets, p) - 1
                     sl_tags[idx] |= cat_with_parents
-                    p = blfind(lit, offsets_lower[idx + 1])
+                    p = blfind(lit, offsets[idx + 1])
 
         # 3. Single-line regexes scanned in C over the '\n'-joined blob
         for r, cat_with_parents in compiled.blob_res:
@@ -421,7 +432,7 @@ def classify(
                     break
                 m = srch(blob, nxt)
 
-        str_tags = dict(zip(single_lines, sl_tags))
+        str_tags = dict(zip(fast_strings, sl_tags))
 
         # 4. Regexes that may match '\n' or use \A/\Z run per string
         for r, cat, cat_with_parents in compiled.fallback_res:
@@ -430,8 +441,9 @@ def classify(
                 if cat not in tags and srch(s) is not None:
                     tags |= cat_with_parents
 
-    # 5. Rare strings containing '\n' are matched directly against full rules
-    for s in multi_lines:
+    # 5. Strings with '\n' or non-ASCII chars (when case-insensitive rules exist)
+    #    are matched directly against full regex rules for exact Unicode semantics.
+    for s in direct_strings:
         tags: Set[str] = set()
         for r, cat, cat_with_parents in compiled.all_rules:
             if cat not in tags and r.search(s) is not None:

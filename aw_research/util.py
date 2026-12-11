@@ -278,7 +278,19 @@ def categorytimes_per_day(
     if not events:
         return pd.DataFrame(index=pd.DatetimeIndex([], freq="D"))
 
-    allowed = set(categories) if categories is not None else None
+    plain_allowed: Optional[set] = None
+    hier_selectors: List[Tuple[str, List[str]]] = []
+    include_catchall = False
+    if categories is not None:
+        plain_allowed = set()
+        for sel in categories:
+            if not sel:
+                include_catchall = True
+            elif "->" in sel:
+                hier_selectors.append((sel, [c.strip() for c in sel.split("->")]))
+            else:
+                plain_allowed.add(sel)
+
     cat_daily: Dict[str, Dict[date, float]] = defaultdict(lambda: defaultdict(float))
     min_d: Optional[date] = None
     max_d: Optional[date] = None
@@ -286,10 +298,18 @@ def categorytimes_per_day(
     for e in events:
         d = e.timestamp.date()
         hours = e.duration.total_seconds() / 3600.0
+        path = event_categories(e)
         matched_any = False
-        for cat in set(event_categories(e)):
-            if allowed is None or cat in allowed:
+        if include_catchall:
+            cat_daily[""][d] += hours
+            matched_any = True
+        for cat in set(path):
+            if plain_allowed is None or cat in plain_allowed:
                 cat_daily[cat][d] += hours
+                matched_any = True
+        for sel, segments in hier_selectors:
+            if path[: len(segments)] == segments:
+                cat_daily[sel][d] += hours
                 matched_any = True
         if matched_any:
             if min_d is None or d < min_d:

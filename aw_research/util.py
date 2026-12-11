@@ -1,11 +1,13 @@
 import logging
+from collections import defaultdict
 from datetime import (
+    date,
     datetime,
     time,
     timedelta,
     timezone,
 )
-from typing import List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 from aw_core import Event
@@ -253,14 +255,77 @@ def in_category(e: Event, category: str) -> bool:
 
 # TODO: Write test that ensures timezone localization is handled correctly
 def categorytime_per_day(events, category):
-    events = [e for e in events if in_category(e, category)]
-    if not events:
+    daily: Dict[date, float] = defaultdict(float)
+    for e in events:
+        if in_category(e, category):
+            daily[e.timestamp.date()] += e.duration.total_seconds() / 3600.0
+    if not daily:
         raise Exception("No events to calculate on")
-    ts = pd.Series(
-        [e.duration.total_seconds() / 3600 for e in events],
-        index=pd.DatetimeIndex([e.timestamp for e in events]).tz_localize(None),
-    )
-    return ts.resample("1D").apply("sum")
+    idx = pd.date_range(min(daily), max(daily), freq="D")
+    return pd.Series([daily.get(d.date(), 0.0) for d in idx], index=idx, dtype=float)
+
+
+def categorytimes_per_day(
+    events: List[Event],
+    categories: Optional[Iterable[str]] = None,
+) -> pd.DataFrame:
+    """Single-pass daily category hours DataFrame for all (or selected) categories.
+
+    Equivalent to calling :func:`categorytime_per_day` per category and combining
+    into a DataFrame with missing days filled with ``0.0``, but O(N) instead of
+    O(C * N).
+    """
+    if not events:
+        return pd.DataFrame(index=pd.DatetimeIndex([], freq="D"))
+
+    plain_allowed: Optional[set] = None
+    hier_selectors: List[Tuple[str, List[str]]] = []
+    include_catchall = False
+    if categories is not None:
+        plain_allowed = set()
+        for sel in categories:
+            if not sel:
+                include_catchall = True
+            elif "->" in sel:
+                hier_selectors.append((sel, [c.strip() for c in sel.split("->")]))
+            else:
+                plain_allowed.add(sel)
+
+    cat_daily: Dict[str, Dict[date, float]] = defaultdict(lambda: defaultdict(float))
+    min_d: Optional[date] = None
+    max_d: Optional[date] = None
+
+    for e in events:
+        d = e.timestamp.date()
+        hours = e.duration.total_seconds() / 3600.0
+        path = event_categories(e)
+        matched_any = False
+        if include_catchall:
+            cat_daily[""][d] += hours
+            matched_any = True
+        for cat in set(path):
+            if plain_allowed is None or cat in plain_allowed:
+                cat_daily[cat][d] += hours
+                matched_any = True
+        for sel, segments in hier_selectors:
+            if path[: len(segments)] == segments:
+                cat_daily[sel][d] += hours
+                matched_any = True
+        if matched_any:
+            if min_d is None or d < min_d:
+                min_d = d
+            if max_d is None or d > max_d:
+                max_d = d
+
+    if not cat_daily or min_d is None or max_d is None:
+        return pd.DataFrame(index=pd.DatetimeIndex([], freq="D"))
+
+    idx = pd.date_range(min_d, max_d, freq="D")
+    dates = [d.date() for d in idx]
+    data = {
+        cat: [day_map.get(d, 0.0) for d in dates] for cat, day_map in cat_daily.items()
+    }
+    return pd.DataFrame(data, index=idx, dtype=float)
 
 
 # TODO: Refactor into categorytime_per_hour? (that you just pass a day of events to)

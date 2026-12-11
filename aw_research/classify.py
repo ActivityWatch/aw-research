@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import typing
+from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -161,68 +162,352 @@ def build_category_path(cat: str) -> List[str]:
     return path
 
 
+_NEVER_MATCH = "(?!)"
+_REGEX_META = frozenset(r".^$*+?{}[]\|()")
+# Patterns containing any of these might match '\n', cross line boundaries,
+# depend on whole-string \A/\Z, or alter flags; route them to per-string matching.
+_UNSAFE_BLOB_RE = re.compile(
+    r"\\(?:s|n|r|v|f|W|D|S|A|Z|x|u|U|N|[0-7])|\[\^|\[[^\]]*-[^\]]*\]|\n|\(\?[a-zA-Z-]*[sm]"
+)
+_INLINE_FLAG_RE = re.compile(r"\(\?[aiLmsux]+\)")
+
+
+def _split_top_level_alt(pattern: str) -> List[str]:
+    """Split a regex pattern on top-level `|` (outside groups and char classes)."""
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if in_class:
+            buf.append(ch)
+            if ch == "]":
+                in_class = False
+            continue
+        if ch == "[":
+            in_class = True
+            buf.append(ch)
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            continue
+        if ch == ")":
+            depth -= 1
+            buf.append(ch)
+            continue
+        if ch == "|" and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _extract_literals(branch: str) -> Optional[List[str]]:
+    """If `branch` matches only a small finite set of exact literals (no regex
+    semantics beyond optional escaped punctuation or a single `[Aa]`-style
+    two-char class), return those literal strings; otherwise return None."""
+    i = 0
+    n = len(branch)
+    # List of choices at each position; expand only if total combinations <= 4
+    prefixes: List[str] = [""]
+    while i < n:
+        ch = branch[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = branch[i + 1]
+            if nxt.isalnum():  # \b, \d, \w, \s, \1, etc.
+                return None
+            prefixes = [p + nxt for p in prefixes]
+            i += 2
+        elif ch == "[":
+            end = branch.find("]", i + 1)
+            if end == -1 or end == i + 1:
+                return None
+            inner = branch[i + 1 : end]
+            # Only simple literal char classes (no negation ^, ranges -, escapes \)
+            if (
+                inner.startswith("^")
+                or "-" in inner
+                or "\\" in inner
+                or len(inner) > 2
+                or len(prefixes) * len(inner) > 4
+            ):
+                return None
+            prefixes = [p + c for p in prefixes for c in inner]
+            i = end + 1
+        elif ch in _REGEX_META:
+            return None
+        else:
+            prefixes = [p + ch for p in prefixes]
+            i += 1
+    # Reject empty literal (would match every string) or newline (blob separator)
+    if not prefixes or any(not p or "\n" in p for p in prefixes):
+        return None
+    return prefixes
+
+
+class _CompiledClasses:
+    """Precomputed matchers and hierarchy lookups for a ruleset."""
+
+    def __init__(
+        self,
+        rule_list: List[Tuple[str, str, Optional[str]]],
+        parents_map: Dict[str, str],
+    ) -> None:
+        self.rule_list = rule_list
+        self.parents_map = parents_map
+        self.cat_order: Dict[str, int] = {
+            cat: i for i, (_, cat, _) in enumerate(rule_list)
+        }
+        self.cat_parents: Dict[str, frozenset] = {}
+        self.cat_paths: Dict[str, Tuple[str, ...]] = {}
+        self.cat_hier: Dict[str, str] = {}
+
+        # All valid compiled rules (used for rare multi-line strings)
+        self.all_rules: List[Tuple[re.Pattern, str, frozenset]] = []
+        # Fast-path matchers for single-line strings joined with '\n'
+        self.lits_cs: List[Tuple[str, frozenset]] = []
+        self.lits_ci: List[Tuple[str, frozenset]] = []
+        self.blob_res: List[Tuple[re.Pattern, frozenset]] = []
+        self.fallback_res: List[Tuple[re.Pattern, str, frozenset]] = []
+
+        for re_pattern, cat, _ in rule_list:
+            if cat not in self.cat_parents:
+                parents = frozenset(get_parent_categories(cat))
+                self.cat_parents[cat] = parents
+                self.cat_paths[cat] = tuple(build_category_path(cat))
+                self.cat_hier[cat] = build_category_hierarchy(cat)
+
+            if not re_pattern or re_pattern == _NEVER_MATCH:
+                continue
+
+            try:
+                full_re = re.compile(re_pattern)
+            except Exception:
+                logger.warning(f"Failed to compile regex for {cat}: {re_pattern}")
+                continue
+
+            cat_with_parents = frozenset((cat,)) | self.cat_parents[cat]
+            self.all_rules.append((full_re, cat, cat_with_parents))
+
+            ci = re_pattern.startswith("(?i)")
+            body = re_pattern[4:] if ci else re_pattern
+            if _INLINE_FLAG_RE.search(body):
+                self.fallback_res.append((full_re, cat, cat_with_parents))
+                continue
+
+            rems: List[str] = []
+            for branch in _split_top_level_alt(body):
+                lits = _extract_literals(branch)
+                # Case-insensitive literal fast path is only exact on ASCII
+                # (Unicode re.IGNORECASE folds e.g. 's' <-> 'ſ' and 'σ' <-> 'ς').
+                if lits is not None and (not ci or all(lt.isascii() for lt in lits)):
+                    for lt in lits:
+                        if ci:
+                            self.lits_ci.append((lt.lower(), cat_with_parents))
+                        else:
+                            self.lits_cs.append((lt, cat_with_parents))
+                else:
+                    rems.append(branch)
+
+            if rems:
+                rem_pat = "|".join(rems)
+                if _UNSAFE_BLOB_RE.search(rem_pat):
+                    rem_full = ("(?i)" + rem_pat) if ci else rem_pat
+                    self.fallback_res.append(
+                        (re.compile(rem_full), cat, cat_with_parents)
+                    )
+                else:
+                    flags = re.MULTILINE | (re.IGNORECASE if ci else 0)
+                    compiled_rem = re.compile(rem_pat, flags)
+                    if compiled_rem.search("\n") is not None:
+                        rem_full = ("(?i)" + rem_pat) if ci else rem_pat
+                        self.fallback_res.append(
+                            (re.compile(rem_full), cat, cat_with_parents)
+                        )
+                    else:
+                        self.blob_res.append((compiled_rem, cat_with_parents))
+
+
+_compiled_cache: Optional[_CompiledClasses] = None
+
+
+def _get_compiled_classes() -> _CompiledClasses:
+    global _compiled_cache
+    assert classes is not None and parent_categories is not None
+    if (
+        _compiled_cache is None
+        or _compiled_cache.rule_list is not classes
+        or _compiled_cache.parents_map is not parent_categories
+    ):
+        _compiled_cache = _CompiledClasses(classes, parent_categories)
+    return _compiled_cache
+
+
+def _build_blob(strings: List[str]) -> Tuple[str, List[int]]:
+    offsets = [0] * (len(strings) + 1)
+    pos = 0
+    for i, s in enumerate(strings):
+        offsets[i] = pos
+        pos += len(s) + 1
+    offsets[len(strings)] = pos
+    return "\n".join(strings), offsets
+
+
 @requires_init_classes
 def classify(
     events: List[Event], include_app=False, max_category_depth=3
 ) -> List[Event]:
     assert classes  # just to quiet typechecker, checked by decorator
 
-    for e in events:
-        e.data["$tags"] = set()
-        e.data["$category_hierarchy"] = "Uncategorized"
-        e.data["$category_path"] = ["Uncategorized"]
+    if not events:
+        return events
+
+    compiled = _get_compiled_classes()
 
     # Rules only look at title/app/url, and those repeat heavily (the same window
-    # title recurs many times), so match each distinct combination once.
-    attrs = ("title", "app", "url")
-    keys = {tuple(e.data.get(a) for a in attrs) for e in events}
-    key_tags: Dict[tuple, Set[str]] = {k: set() for k in keys}
+    # title or app recurs thousands of times), so match each distinct string once
+    # and resolve category paths/hierarchies once per distinct (title, app, url).
+    keys = {(e.data.get("title"), e.data.get("app"), e.data.get("url")) for e in events}
+    unique_strings = {v for k in keys for v in k if isinstance(v, str)}
+    # Fast blob path applies to single-line ASCII strings (guaranteed exact for
+    # ASCII re.IGNORECASE); strings with '\n' or non-ASCII chars use full rules.
+    fast_strings = [
+        s
+        for s in unique_strings
+        if "\n" not in s and (not compiled.lits_ci or s.isascii())
+    ]
+    direct_strings = [
+        s for s in unique_strings if "\n" in s or (compiled.lits_ci and not s.isascii())
+    ]
 
-    for re_pattern, cat, _ in classes:
-        try:
-            r = re.compile(re_pattern)
-        except Exception:
-            logger.warning(f"Failed to compile regex for {cat}: {re_pattern}")
+    str_tags: Dict[str, Set[str]] = {}
+    if fast_strings:
+        sl_tags: List[Set[str]] = [set() for _ in range(len(fast_strings))]
+        blob, offsets = _build_blob(fast_strings)
+        blob_len = len(blob)
+
+        # 1. Case-sensitive literals via C str.find()
+        bfind = blob.find
+        for lit, cat_with_parents in compiled.lits_cs:
+            p = bfind(lit)
+            while p != -1:
+                idx = bisect_right(offsets, p) - 1
+                sl_tags[idx] |= cat_with_parents
+                p = bfind(lit, offsets[idx + 1])
+
+        # 2. Case-insensitive ASCII literals via C str.find() on lowercased blob
+        if compiled.lits_ci:
+            blob_lower = blob.lower()
+            blfind = blob_lower.find
+            for lit, cat_with_parents in compiled.lits_ci:
+                p = blfind(lit)
+                while p != -1:
+                    idx = bisect_right(offsets, p) - 1
+                    sl_tags[idx] |= cat_with_parents
+                    p = blfind(lit, offsets[idx + 1])
+
+        # 3. Single-line regexes scanned in C over the '\n'-joined blob
+        for r, cat_with_parents in compiled.blob_res:
+            srch = r.search
+            m = srch(blob)
+            while m is not None:
+                idx = bisect_right(offsets, m.start()) - 1
+                sl_tags[idx] |= cat_with_parents
+                nxt = offsets[idx + 1]
+                if nxt >= blob_len:
+                    break
+                m = srch(blob, nxt)
+
+        str_tags = dict(zip(fast_strings, sl_tags))
+
+        # 4. Regexes that may match '\n' or use \A/\Z run per string
+        for r, cat, cat_with_parents in compiled.fallback_res:
+            srch = r.search
+            for s, tags in str_tags.items():
+                if cat not in tags and srch(s) is not None:
+                    tags |= cat_with_parents
+
+    # 5. Strings with '\n' or non-ASCII chars (when case-insensitive rules exist)
+    #    are matched directly against full regex rules for exact Unicode semantics.
+    for s in direct_strings:
+        tags: Set[str] = set()
+        for r, cat, cat_with_parents in compiled.all_rules:
+            if cat not in tags and r.search(s) is not None:
+                tags |= cat_with_parents
+        str_tags[s] = tags
+
+    cat_order = compiled.cat_order
+    cat_paths = compiled.cat_paths
+    cat_hier = compiled.cat_hier
+    uncat_tags = frozenset(("Uncategorized",))
+    uncat_path = ("Uncategorized",)
+    uncat_hier = _restrict_category_depth("Uncategorized", max_category_depth)
+
+    # Memoize path/hierarchy resolution by (frozenset(tags), app_if_included)
+    resolved_cache: Dict[
+        Tuple[frozenset, Optional[str]], Tuple[frozenset, Tuple[str, ...], str]
+    ] = {}
+    key_result: Dict[tuple, Tuple[frozenset, Tuple[str, ...], str]] = {}
+
+    for key in keys:
+        t, a, u = key
+        tags = set()
+        if isinstance(t, str):
+            tags |= str_tags[t]
+        if isinstance(a, str):
+            tags |= str_tags[a]
+        if isinstance(u, str):
+            tags |= str_tags[u]
+
+        app = a if include_app else None
+        if not tags:
+            key_result[key] = (uncat_tags, uncat_path, uncat_hier)
             continue
 
-        parents = None
-        for key, tags in key_tags.items():
-            if cat in tags:
-                continue
-            # Missing or non-string values (e.g. a null title from some
-            # watchers/imports) can't match a rule; skip instead of raising.
-            if any(isinstance(v, str) and r.search(v) for v in key):
-                if parents is None:
-                    parents = get_parent_categories(cat)
-                tags.add(cat)
-                tags |= parents
-
-    for e in events:
-        e.data["$tags"] = set(key_tags[tuple(e.data.get(a) for a in attrs)])
-
-    # index of the last definition of each category
-    cat_order: Dict[str, int] = {cat: i for i, (_, cat, _) in enumerate(classes)}
-
-    for e in events:
-        app = e.data.get("app", None) if include_app else None
-        if e.data["$tags"]:
+        tags_frozen = frozenset(tags)
+        cache_k = (tags_frozen, app)
+        res = resolved_cache.get(cache_k)
+        if res is None:
             # Always assign the deepest category.
             # Ties are broken by definition order, the later definition winning
             # (like aw-server's categorize), not by set iteration order which
             # varies between runs.
-            tags = sorted(e.data["$tags"], key=lambda c: (-cat_order.get(c, -1), c))
-            path = max((build_category_path(cat) for cat in tags), key=len)
-            e.data["$category_path"] = path
-            e.data["$category_hierarchy"] = build_category_hierarchy(path[-1], app=app)
-
-        # Restrict maximum category depth
-        e.data["$category_hierarchy"] = _restrict_category_depth(
-            e.data["$category_hierarchy"], max_category_depth
-        )
+            best_cat = max(
+                sorted(tags_frozen, key=lambda c: (-cat_order.get(c, -1), c)),
+                key=lambda c: len(cat_paths.get(c) or build_category_path(c)),
+            )
+            path = cat_paths.get(best_cat) or tuple(build_category_path(best_cat))
+            if app:
+                hier = build_category_hierarchy(path[-1], app=app)
+            else:
+                hier = cat_hier.get(path[-1]) or build_category_hierarchy(path[-1])
+            hier = _restrict_category_depth(hier, max_category_depth)
+            res = (tags_frozen, path, hier)
+            resolved_cache[cache_k] = res
+        key_result[key] = res
 
     for e in events:
-        if not e.data["$tags"]:
-            e.data["$tags"].add("Uncategorized")
+        d = e.data
+        tags_frozen, path, hier = key_result[
+            (d.get("title"), d.get("app"), d.get("url"))
+        ]
+        d["$tags"] = set(tags_frozen)
+        d["$category_path"] = list(path)
+        d["$category_hierarchy"] = hier
 
     return events
 

@@ -167,7 +167,7 @@ _REGEX_META = frozenset(r".^$*+?{}[]\|()")
 # Patterns containing any of these might match '\n', cross line boundaries,
 # depend on whole-string \A/\Z, or alter flags; route them to per-string matching.
 _UNSAFE_BLOB_RE = re.compile(
-    r"\\(?:s|n|r|v|f|W|D|S|A|Z|x|u|U|N|[0-7])|\[\^|\[[^\]]*-[^\]]*\]|\n|\(\?[a-zA-Z]*[sm]"
+    r"\\(?:s|n|r|v|f|W|D|S|A|Z|x|u|U|N|[0-7])|\[\^|\[[^\]]*-[^\]]*\]|\n|\(\?[a-zA-Z-]*[sm]"
 )
 _INLINE_FLAG_RE = re.compile(r"\(\?[aiLmsux]+\)")
 

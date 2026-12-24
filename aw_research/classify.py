@@ -787,7 +787,7 @@ def _print_category(events, cat="Uncategorized", n=10):
 
 
 def _datetime_arg(s: str) -> datetime:
-    return datetime.strptime(s, "%Y-%m-%d")
+    return datetime.strptime(s, "%Y-%m-%d").astimezone()
 
 
 def _build_argparse(parser):
@@ -864,19 +864,31 @@ def _plot_category_daily_trend(events, categories):
 
 
 def _main(args):
-    _init_classes("categories.toml")
+    try:
+        _init_classes("categories.toml")
+    except FileNotFoundError:
+        raise SystemExit(
+            "No categories.toml in this directory. Copy categories.example.toml "
+            "to categories.toml and edit it to fit you."
+        )
 
     if args.cmd2 in ["summary", "summary_plot", "apps", "cat", "cat_plot"]:
         if not args.end:
-            args.end = datetime.now()
+            args.end = datetime.now().astimezone()
         if not args.start:
             how_far_back = timedelta(hours=1 * 12)
             args.start = args.end - how_far_back
+        awc = ActivityWatchClient("aw-research")
         events = get_events(
+            awc,
+            awc.client_hostname,
             args.start,
             args.end,
-            include_toggl="./data/private/Toggl_time_entries_2017-12-17_to_2018-11-11.csv",
+            include_smartertime=None,
         )
+        if not events:
+            print(f"No events between {args.start} and {args.end}")
+            return
         _print_summary(events)
 
         events = classify(events, include_app=False)
